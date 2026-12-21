@@ -5,6 +5,7 @@ import mimetypes
 import os
 import re
 import sys
+from html import escape
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -20,11 +21,293 @@ TRANSLATE_TIMEOUT = 120
 MAX_TRANSLATE_CHARS = 4000
 DELETE_HTML_AFTER_MD = True  # borra el .html una vez generado el .md
 
+# API interna que usa la web de X para cargar los artículos.
+X_API_BEARER = (
+    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D"
+    "1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+)
+X_ARTICLE_QUERY_ID = "cdlQRFp3jA0rkHZOQqZM7Q"
+X_ARTICLE_QUERY_NAME = "ArticleByTweetId"
 
-def download_html(url):
-    response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-    response.raise_for_status()
-    return response.content.decode(response.encoding or "utf-8", errors="ignore")
+
+def extract_tweet_id(url):
+    match = re.search(r"/(?:status|statuses|article)/(\d+)", url)
+    return match.group(1) if match else None
+
+
+def fetch_article_data(url):
+    """Obtiene el artículo desde la API GraphQL de X usando un guest token."""
+    tweet_id = extract_tweet_id(url)
+    if not tweet_id:
+        raise RuntimeError(
+            "No se pudo obtener el ID del tuit del artículo a partir de la URL"
+        )
+
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+            ),
+            "Authorization": f"Bearer {X_API_BEARER}",
+            "x-twitter-active-user": "yes",
+            "x-twitter-client-language": "en",
+            "Referer": "https://x.com/",
+        }
+    )
+
+    try:
+        activate = session.post(
+            "https://api.x.com/1.1/guest/activate.json", timeout=TIMEOUT
+        )
+        activate.raise_for_status()
+        session.headers["x-guest-token"] = activate.json()["guest_token"]
+
+        response = session.get(
+            f"https://api.x.com/graphql/{X_ARTICLE_QUERY_ID}/{X_ARTICLE_QUERY_NAME}",
+            params={
+                "variables": f'{{"restId":"{tweet_id}"}}',
+                "features": "{}",
+                "fieldToggles": "{}",
+            },
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+    except (requests.RequestException, KeyError, ValueError) as error:
+        raise RuntimeError(
+            f"No se pudo consultar la API de X para obtener el artículo: {error}"
+        ) from error
+
+    try:
+        tweet = response.json()["data"]["tweet_result_by_rest_id"]["result"]
+        if tweet.get("__typename") == "TweetWithVisibilityResults":
+            tweet = tweet["tweet"]
+        article = tweet["article"]["article_results"]["result"]
+    except (KeyError, TypeError) as error:
+        raise RuntimeError(
+            "La URL no contiene un artículo de X disponible públicamente"
+        ) from error
+
+    if not article.get("content_state"):
+        raise RuntimeError("El artículo de X no tiene contenido accesible")
+
+    return article
+
+
+def render_inline_html(block, entity_map):
+    text = block.get("text", "")
+    ranges = []
+
+    for entity_range in block.get("entity_ranges", []) or []:
+        entity = entity_map.get(str(entity_range.get("key")))
+        if not entity:
+            continue
+        offset = entity_range.get("offset", 0)
+        end = offset + entity_range.get("length", 0)
+        if entity.get("type") == "LINK":
+            href = entity.get("data", {}).get("url")
+            if href:
+                ranges.append((offset, end, "a", f'href="{escape(href, quote=True)}"'))
+
+    styles = {
+        "Bold": "strong",
+        "Italic": "em",
+        "Underline": "u",
+        "Strikethrough": "s",
+        "Code": "code",
+    }
+    for style_range in block.get("inline_style_ranges", []) or []:
+        tag = styles.get(style_range.get("style"))
+        if not tag:
+            continue
+        offset = style_range.get("offset", 0)
+        end = offset + style_range.get("length", 0)
+        ranges.append((offset, end, tag, ""))
+
+    if not ranges:
+        return escape(text)
+
+    boundaries = {0, len(text)}
+    for start, end, _, _ in ranges:
+        boundaries.add(max(0, min(len(text), start)))
+        boundaries.add(max(0, min(len(text), end)))
+    points = sorted(boundaries)
+
+    parts = []
+    for start, end in zip(points, points[1:]):
+        if start >= end:
+            continue
+        chunk = escape(text[start:end])
+        if not chunk.strip():
+            parts.append(chunk)
+            continue
+        active = [
+            (tag, attrs)
+            for r_start, r_end, tag, attrs in ranges
+            if r_start <= start and end <= r_end
+        ]
+        # Los estilos van dentro del enlace.
+        active.sort(key=lambda item: item[0] != "a")
+        for tag, attrs in active:
+            chunk = (
+                f"<{tag} {attrs}>{chunk}</{tag}>"
+                if attrs
+                else f"<{tag}>{chunk}</{tag}>"
+            )
+        parts.append(chunk)
+
+    return "".join(parts)
+
+
+def article_media_map(article):
+    media_map = {}
+    for media in article.get("media_entities", []) or []:
+        media_id = media.get("media_id")
+        info = media.get("media_info") or {}
+        if not media_id or not info:
+            continue
+        if info.get("__typename") == "ApiImage" and info.get("original_img_url"):
+            media_map[media_id] = {
+                "url": info["original_img_url"],
+                "alt": info.get("alt_text") or "",
+            }
+        elif info.get("__typename") in ("ApiVideo", "ApiGif"):
+            variants = [v for v in info.get("variants", []) or [] if v.get("url")]
+            variants.sort(key=lambda v: v.get("bit_rate") or 0, reverse=True)
+            video = next(
+                (
+                    v["url"]
+                    for v in variants
+                    if v.get("content_type") == "video/mp4"
+                    or ".mp4" in v["url"]
+                ),
+                variants[0]["url"] if variants else None,
+            )
+            if video:
+                if info.get("__typename") == "ApiGif":
+                    media_map[media_id] = {
+                        "url": video,
+                        "alt": info.get("alt_text") or "",
+                    }
+                else:
+                    media_map[media_id] = {
+                        "url": video,
+                        "alt": info.get("alt_text") or "",
+                        "video": True,
+                    }
+    return media_map
+
+
+def render_atomic_block(block, entity_map, media_map):
+    html = []
+    for entity_range in block.get("entity_ranges", []) or []:
+        entity = entity_map.get(str(entity_range.get("key")))
+        if not entity:
+            continue
+
+        entity_type = entity.get("type")
+        data = entity.get("data") or {}
+
+        if entity_type == "MEDIA":
+            for item in data.get("media_items", []) or []:
+                media_id = item.get("media_id") or item.get("mediaId")
+                media = media_map.get(media_id)
+                if not media:
+                    continue
+                if media.get("video"):
+                    html.append(
+                        f'<p><a href="{escape(media["url"], quote=True)}">'
+                        "Ver vídeo</a></p>"
+                    )
+                else:
+                    html.append(
+                        f'<img src="{escape(media["url"], quote=True)}" '
+                        f'alt="{escape(media["alt"], quote=True)}">'
+                    )
+        elif entity_type == "TWEET":
+            tweet_id = data.get("tweet_id") or data.get("tweetId")
+            if tweet_id:
+                html.append(
+                    f'<p><a href="https://x.com/i/status/{tweet_id}">'
+                    f"Ver publicación en X</a></p>"
+                )
+
+    return "".join(html)
+
+
+def article_to_html(article):
+    """Convierte el content_state (Draft.js) del artículo a HTML."""
+    content_state = article.get("content_state") or {}
+    blocks = content_state.get("blocks") or []
+    entity_map = {
+        str(entry.get("key")): entry.get("value") or {}
+        for entry in content_state.get("entity_map") or []
+    }
+    media_map = article_media_map(article)
+
+    parts = [f"<h1>{escape(article.get('title', ''))}</h1>"]
+
+    cover = (
+        (article.get("cover_media_results") or {}).get("result") or {}
+    ).get("media_info") or {}
+    if cover.get("original_img_url"):
+        parts.append(
+            f'<p><img src="{escape(cover["original_img_url"], quote=True)}" '
+            f'alt="{escape(cover.get("alt_text") or "", quote=True)}"></p>'
+        )
+
+    headings = {
+        "header-one": "h2",
+        "header-two": "h3",
+        "header-three": "h4",
+    }
+    list_tag = None
+    list_items = []
+
+    def flush_list():
+        nonlocal list_tag, list_items
+        if list_tag:
+            parts.append(f"<{list_tag}>" + "".join(list_items) + f"</{list_tag}>")
+            list_tag = None
+            list_items = []
+
+    for block in blocks:
+        block_type = block.get("type") or "unstyled"
+
+        if block_type in ("unordered-list-item", "ordered-list-item"):
+            tag = "ol" if block_type == "ordered-list-item" else "ul"
+            if list_tag != tag:
+                flush_list()
+                list_tag = tag
+            list_items.append(
+                f"<li>{render_inline_html(block, entity_map)}</li>"
+            )
+            continue
+
+        flush_list()
+
+        if block_type == "atomic":
+            parts.append(render_atomic_block(block, entity_map, media_map))
+            continue
+
+        content = render_inline_html(block, entity_map)
+        if block_type in headings:
+            tag = headings[block_type]
+            parts.append(f"<{tag}>{content}</{tag}>")
+        elif block_type == "blockquote":
+            parts.append(f"<blockquote>{content}</blockquote>")
+        elif block_type == "code-block":
+            parts.append(f"<pre><code>{content}</code></pre>")
+        else:
+            parts.append(f"<p>{content}</p>")
+
+    flush_list()
+
+    return (
+        "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>"
+        f"<article>{''.join(parts)}</article></body></html>"
+    )
 
 
 def clean_x_html(html):
@@ -325,7 +608,7 @@ def main():
     parsed = urlparse(article_ref)
 
     if parsed.scheme in ("http", "https"):
-        html = download_html(article_ref)
+        html = article_to_html(fetch_article_data(article_ref))
         soup = clean_x_html(html)
         title = extract_article_title(soup)
         slug = make_slug(title, article_ref)
